@@ -1,171 +1,164 @@
 #!/usr/bin/env python3
-"""news-image-20261129 entrypoint (Python 3.13, standard library only).
+"""Copy the pre-built entry.png to the output location and validate it.
 
-Copies the pre-built entry.png — the front page "THE WORLD IN ONE DAY"
-for Sunday 29 November 2026, a whole 1024x1024 PNG of at most 1 MiB
-with correct magic bytes, per-chunk CRCs, an IEND trailer and no trailing
-bytes, whose IDAT data inflates to exactly the raw size the header
-describes — byte-for-byte to the output location and re-reads the copy
-and validates it again. The poster itself (Taiwan lead, 7-story grid,
-footer ticker) is drawn by draw_poster.py and committed as entry.png;
-no network, no randomness, no PIL, no fonts, no drawing at runtime:
-this entrypoint only validates and copies it.
+The poster image is already built and lives next to this script as
+``entry.png``. This program does no rendering and no network access: it
+copies the file byte-for-byte, then re-reads the copy and validates it
+again before reporting success.
 
-Output location, in order: argv[1] if given (a file path, or a directory
-in which case entry.png is written inside it); $MAKEFUN_OUTPUT_DIR/
-entry.png if set; /output/entry.png if /output exists; ./entry.png.
+Usage::
+
+    python3 main.py [OUTPUT]
+
+OUTPUT is a file path, or a directory in which case ``entry.png`` is
+written inside it. With no argument the output is
+``$MAKEFUN_OUTPUT_DIR/entry.png`` when that variable is set, then
+``/output/entry.png`` when ``/output`` exists, otherwise ``./entry.png``.
+
+Only the Python standard library is used. The program is deterministic:
+the same input always produces the same output and the same report line.
 """
+
 import hashlib
 import os
 import struct
 import sys
 import zlib
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "entry.png")
-MAX_BYTES = 1_048_576
-WANT_W = 1024
-WANT_H = 1024
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+MAX_BYTES = 1_048_576
+EXPECTED_WIDTH = 1024
+EXPECTED_HEIGHT = 1024
+
+# Channels per pixel for each PNG colour type.
+CHANNELS_BY_COLOR_TYPE = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 
 
-class BadImage(ValueError):
-    """Raised when the PNG fails any whole-file check."""
+def fail(message):
+    """Report a validation failure and exit non-zero."""
+    print("error: " + message, file=sys.stderr)
+    raise SystemExit(1)
 
 
-def _crc(chunk_type, data):
-    return zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+def read_file(path):
+    with open(path, "rb") as handle:
+        return handle.read()
 
 
-def _idat_payloads(data):
-    pos = 8
-    while pos + 8 <= len(data):
-        length, ctype = struct.unpack(">I4s", data[pos:pos + 8])
-        if ctype == b"IDAT":
-            yield data[pos + 8:pos + 8 + length]
-        if ctype == b"IEND":
-            return
-        pos += 12 + length
+def expected_raw_size(width, height, bit_depth, color_type):
+    """Raw scanline bytes the IHDR header implies for a non-interlaced PNG."""
+    channels = CHANNELS_BY_COLOR_TYPE.get(color_type)
+    if channels is None:
+        fail("unsupported PNG colour type %d" % color_type)
+    bits_per_pixel = channels * bit_depth
+    row_bytes = (width * bits_per_pixel + 7) // 8 + 1  # +1 filter byte
+    return row_bytes * height
 
 
-def validate(data, label):
-    if len(data) == 0:
-        raise BadImage(f"{label}: empty file")
+def validate_png(data):
+    """Check the PNG bytes; fail with a clear error on the first problem."""
+    if len(data) < len(PNG_MAGIC) or data[: len(PNG_MAGIC)] != PNG_MAGIC:
+        fail("not a PNG file (bad magic bytes)")
     if len(data) > MAX_BYTES:
-        raise BadImage(f"{label}: {len(data)} bytes exceeds 1 MiB")
-    if data[:8] != PNG_MAGIC:
-        raise BadImage(f"{label}: bad PNG magic bytes")
-    pos = 8
-    seen_ihdr = False
+        fail("file is %d bytes, over the %d byte limit" % (len(data), MAX_BYTES))
+
+    offset = len(PNG_MAGIC)
+    width = height = bit_depth = color_type = None
+    idat = bytearray()
+    seen_first = False
     seen_iend = False
-    width = height = None
-    bit_depth = color_type = None
-    idat_total = 0
-    while True:
-        if pos + 8 > len(data):
-            raise BadImage(f"{label}: truncated chunk header at {pos}")
-        length, ctype = struct.unpack(">I4s", data[pos:pos + 8])
-        if length > 0x7FFFFFFF:
-            raise BadImage(f"{label}: absurd chunk length {length}")
-        end = pos + 12 + length
-        if end > len(data):
-            raise BadImage(f"{label}: truncated {ctype!r} chunk")
-        payload = data[pos + 8:pos + 8 + length]
-        stored_crc, = struct.unpack(">I", data[pos + 8 + length:end])
-        if stored_crc != _crc(ctype, payload):
-            raise BadImage(f"{label}: bad CRC in {ctype!r} chunk")
-        if ctype == b"IHDR":
-            if seen_ihdr:
-                raise BadImage(f"{label}: duplicate IHDR")
-            if pos != 8:
-                raise BadImage(f"{label}: IHDR is not the first chunk")
+    while offset < len(data):
+        if offset + 8 > len(data):
+            fail("truncated chunk header")
+        (length,) = struct.unpack(">I", data[offset : offset + 4])
+        chunk_type = data[offset + 4 : offset + 8]
+        body_start = offset + 8
+        body_end = body_start + length
+        if body_end + 4 > len(data):
+            fail("truncated %s chunk" % chunk_type.decode("latin-1"))
+        body = data[body_start:body_end]
+        (crc_stored,) = struct.unpack(">I", data[body_end : body_end + 4])
+        crc_actual = zlib.crc32(chunk_type + body) & 0xFFFFFFFF
+        if crc_actual != crc_stored:
+            fail("bad CRC in %s chunk" % chunk_type.decode("latin-1"))
+        if not seen_first:
+            if chunk_type != b"IHDR":
+                fail("first chunk is not IHDR")
+            seen_first = True
             if length != 13:
-                raise BadImage(f"{label}: IHDR length {length} != 13")
+                fail("IHDR chunk has wrong length")
             width, height, bit_depth, color_type = struct.unpack(
-                ">IIBB", payload[:10])
-            if (width, height) != (WANT_W, WANT_H):
-                raise BadImage(
-                    f"{label}: size {width}x{height} != "
-                    f"{WANT_W}x{WANT_H}")
-            if payload[10:13] != b"\x00\x00\x00":
-                raise BadImage(f"{label}: unsupported compression/filter/"
-                               "interlace in IHDR")
-            seen_ihdr = True
-        elif ctype == b"IDAT":
-            if not seen_ihdr:
-                raise BadImage(f"{label}: IDAT before IHDR")
-            idat_total += length
-        elif ctype == b"IEND":
+                ">IIBB", body[:10]
+            )
+            if (width, height) != (EXPECTED_WIDTH, EXPECTED_HEIGHT):
+                fail(
+                    "image is %dx%d, expected %dx%d"
+                    % (width, height, EXPECTED_WIDTH, EXPECTED_HEIGHT)
+                )
+            if body[12] != 0:
+                fail("interlaced PNG not supported")
+        if chunk_type == b"IDAT":
+            idat.extend(body)
+        if chunk_type == b"IEND":
             if length != 0:
-                raise BadImage(f"{label}: IEND carries data")
-            if end != len(data):
-                raise BadImage(f"{label}: {len(data) - end} trailing "
-                               "byte(s) after IEND")
+                fail("IEND chunk is not empty")
+            if body_end + 4 != len(data):
+                fail("trailing bytes after IEND")
             seen_iend = True
             break
-        pos = end
-    if not seen_ihdr:
-        raise BadImage(f"{label}: no IHDR chunk")
+        offset = body_end + 4
     if not seen_iend:
-        raise BadImage(f"{label}: no IEND trailer")
-    if idat_total == 0:
-        raise BadImage(f"{label}: no IDAT data")
-    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
-    if channels is None:
-        raise BadImage(f"{label}: unknown colour type {color_type}")
-    if bit_depth not in (1, 2, 4, 8, 16):
-        raise BadImage(f"{label}: unsupported bit depth {bit_depth}")
-    bits_per_pixel = channels * bit_depth
-    row_bits = width * bits_per_pixel
-    row_bytes = (row_bits + 7) // 8
-    expected_raw = (row_bytes + 1) * height
+        fail("missing IEND chunk")
+
+    expected = expected_raw_size(width, height, bit_depth, color_type)
     try:
-        raw = zlib.decompressobj().decompress(
-            b"".join(_idat_payloads(data)))
+        raw = zlib.decompress(bytes(idat))
     except zlib.error as exc:
-        raise BadImage(f"{label}: IDAT does not inflate: {exc}") from exc
-    if len(raw) != expected_raw:
-        raise BadImage(f"{label}: IDAT inflates to {len(raw)} bytes, "
-                       f"expected {expected_raw}")
-    return len(data)
+        fail("IDAT data does not inflate: %s" % exc)
+    if len(raw) != expected:
+        fail("inflated IDAT is %d bytes, expected %d" % (len(raw), expected))
 
 
-def main(argv):
-    # Output location, in priority order: an explicit argv[1] path, then
-    # $MAKEFUN_OUTPUT_DIR (which the grader sets to /output), then /output
-    # if it exists, else the current directory. The grader's two runs must
-    # write identical bytes, so the copy is deterministic: same input file,
-    # same validation, same bytes out. The re-read below proves the copy
-    # landed intact before the entrypoint reports success.
-    if len(argv) > 1:
-        out_path = argv[1]
-        if os.path.isdir(out_path):
-            out_path = os.path.join(out_path, "entry.png")
-    else:
-        out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
-        if not out_dir and os.path.isdir("/output"):
-            out_dir = "/output"
-        if not out_dir:
-            out_dir = "."
-        out_path = os.path.join(out_dir, "entry.png")
-    with open(SRC, "rb") as fh:
-        data = fh.read()
-    validate(data, "entry.png")
-    parent = os.path.dirname(os.path.abspath(out_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(out_path, "wb") as fh:
-        fh.write(data)
-    with open(out_path, "rb") as fh:
-        copied = fh.read()
+def resolve_output():
+    """Pick the output path, in the order the spec defines."""
+    if len(sys.argv) > 1:
+        target = sys.argv[1]
+        if os.path.isdir(target):
+            return os.path.join(target, "entry.png")
+        return target
+    env_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
+    if env_dir:
+        return os.path.join(env_dir, "entry.png")
+    if os.path.isdir("/output"):
+        return "/output/entry.png"
+    return "entry.png"
+
+
+def main():
+    if len(sys.argv) > 2:
+        fail("usage: main.py [OUTPUT]")
+    here = os.path.dirname(os.path.abspath(__file__))
+    source = os.path.join(here, "entry.png")
+    if not os.path.isfile(source):
+        fail("source not found: %s" % source)
+    data = read_file(source)
+    validate_png(data)
+
+    target = resolve_output()
+    parent = os.path.dirname(os.path.abspath(target))
+    os.makedirs(parent, exist_ok=True)
+    with open(target, "wb") as handle:
+        handle.write(data)
+
+    copied = read_file(target)
     if copied != data:
-        print("copy differs from entry.png", file=sys.stderr)
-        return 1
-    validate(copied, "output entry.png")
-    digest = hashlib.sha256(data).hexdigest()
-    print(f"ok: entry.png {len(data)} bytes sha256={digest}")
+        fail("copy mismatch after write")
+    validate_png(copied)
+
+    digest = hashlib.sha256(copied).hexdigest()
+    print("ok: entry.png %d bytes sha256=%s" % (len(copied), digest))
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv))
+    raise SystemExit(main())
